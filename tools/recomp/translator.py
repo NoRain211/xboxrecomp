@@ -29,6 +29,13 @@ from .lifter import (Lifter, lift_basic_block, detect_seh_helpers,
                      JOINED, publish_flags)
 
 
+_SSE_COMPARES = frozenset({"comiss", "ucomiss", "comisd", "ucomisd"})
+_FPU_COMPARES = frozenset({"fcomi", "fcomip", "fcompi", "fucomi", "fucomip", "fucompi"})
+# String compares set every flag; behind a rep prefix (another mnemonic) a
+# zero count sets none.
+_STRING_COMPARES = frozenset({"cmpsb", "cmpsw", "cmpsd", "scasb", "scasw", "scasd"})
+
+
 def _merge_flag_states(states):
     """Merge comparable snapshots without requiring identical source operands.
 
@@ -63,16 +70,18 @@ def _merge_flag_states(states):
     return (JOINED, members)
 
 
-def _incoming_flag_state(sources, known, is_entry):
+def _incoming_flag_state(sources, known, is_entry, caller_flags=False):
     """The flag state a block inherits, or None when it cannot be known.
 
     A predecessor with no computed state yet makes the result unknown rather
     than guessed: that costs a fallback condition and never a wrong one.
+    An entry that reads its caller's flags (caller_flags) starts from
+    g_eflags, which the caller published.
     """
-    if is_entry:
+    if is_entry and caller_flags:
         return _merge_flag_states([("eflags", []),
                                   *(known[p] for p in sources if p in known)])
-    if not sources:
+    if is_entry or not sources:
         return None
     if not all(p in known for p in sources):
         return None
@@ -305,6 +314,41 @@ _FLAG_WRITERS = frozenset({
     "ucomiss", "comisd", "ucomisd", "fcomi", "fcomip", "fucomi", "fucomip",
 })
 
+# The flags a call boundary hands over, in two parts: CF, which stc and clc
+# set alone, and the rest, which inc and dec set without touching CF.
+_CARRY = frozenset({"cf"})
+_OTHER_FLAGS = frozenset({"zf"})
+_ALL_FLAGS = _CARRY | _OTHER_FLAGS
+_CARRY_CONDITIONS = {
+    "b": _CARRY, "nae": _CARRY, "c": _CARRY,
+    "ae": _CARRY, "nb": _CARRY, "nc": _CARRY,
+    "be": _ALL_FLAGS, "na": _ALL_FLAGS, "a": _ALL_FLAGS, "nbe": _ALL_FLAGS,
+}
+
+
+def _flags_read(insn):
+    """The parts of _ALL_FLAGS an instruction reads."""
+    m = insn.mnemonic
+    if m in ("adc", "sbb", "rcl", "rcr", "cmc", "salc"):
+        return _CARRY
+    if m in ("pushf", "pushfd", "lahf"):
+        return _ALL_FLAGS
+    if m == "into":
+        return _OTHER_FLAGS
+    if insn.is_cond_jump:
+        if m in ("loop", "jecxz", "jcxz"):
+            return frozenset()
+        cc = m[4:] if m.startswith("loop") else m[1:]
+    elif m.startswith("fcmov"):
+        cc = m[5:]
+    elif m.startswith("cmov"):
+        cc = m[4:]
+    elif m.startswith("set"):
+        cc = m[3:]
+    else:
+        return frozenset()
+    return _CARRY_CONDITIONS.get(cc, _OTHER_FLAGS)
+
 
 
 def load_label_db(labels_json_path):
@@ -376,9 +420,12 @@ class FunctionTranslator:
         self.jump_table_entry_starts = set()
         self._recovered_cfg = {}
         self._ownership_ready = False
+        # _flag_boundaries, computed once the function list is final.
+        self._flag_plan = None
 
     def discover_static_indirect_targets(self, *, coalescing=False):
         """Recover callbacks and the gap entries their bodies reference."""
+        self._flag_plan = None
         callers = None
         while True:
             before = set(self.func_db)
@@ -719,6 +766,8 @@ class FunctionTranslator:
         and a decoded CFG covering the requested extent without gaps. Reject
         mismatches before changing any function metadata.
         """
+        self._flag_plan = None
+
         def reject(reason):
             raise ValueError(
                 f"Invalid recovery coalescence "
@@ -1040,6 +1089,7 @@ class FunctionTranslator:
         if self._ownership_ready:
             return
         self._ownership_ready = True
+        self._flag_plan = None
 
         by_section = {}
         weak_by_section = {}
@@ -1127,6 +1177,7 @@ class FunctionTranslator:
 
         Run after discover_cfg_ownership, which settles translated bounds.
         """
+        self._flag_plan = None
         self._extend_over_trailing_tables()
         sites = []
         for start, info in self.func_db.items():
@@ -1544,6 +1595,227 @@ class FunctionTranslator:
             elif m in _FLAGS_UNDEFINED:
                 last_setter = None
         return False
+
+    def _flag_boundaries(self):
+        """Which calls, rets and tail jumps must carry the flags in g_eflags.
+
+        A boundary carries them only when its far side reads them before
+        setting its own: a jcc after a call to a helper that answers in ZF
+        or CF, or an entry that reads its caller's flags. Compiled code has
+        a handful of such sites, and publishing at every boundary made
+        Wreckless's source a third larger, so one pass over every function
+        finds them and translation publishes only there.
+
+        Returns (reads_in, passes_in, ret_live, live_after): the functions
+        whose caller's flags reach a reader, those whose caller's flags may
+        reach their ret unchanged, those whose flags at ret are read (None
+        when an indirect call or jump makes that all of them), and the call
+        sites whose returned flags are read.
+        """
+        if self._flag_plan is not None:
+            return self._flag_plan
+        facts = []
+        for start, info in self.func_db.items():
+            recovered = self._recovered_cfg.get(start)
+            end = (recovered["end"] if recovered
+                   else info.get("end") or start + info.get("size", 0))
+            if end <= start:
+                continue
+            if recovered:
+                instructions = recovered["instructions"]
+            else:
+                raw = self._read_func_bytes(start, end)
+                instructions = (self.disasm.scan_function(raw, start, end)
+                                if raw else [])
+            if not instructions:
+                continue
+            by_address = {insn.address: insn for insn in instructions}
+            calls = [(insn.address, insn.call_target,
+                      self._flag_uses(by_address, insn.end_address, start, end))
+                     for insn in instructions if insn.is_call]
+            # Where this function's ret obligation goes: a tail jump's target
+            # returns to this function's caller.
+            tails = set()
+            for insn in instructions:
+                if insn.is_branch and insn.jump_target is None:
+                    if not self._is_switch_jump(insn):
+                        tails.add(None)
+                elif insn.is_branch and not start <= insn.jump_target < end:
+                    tails.add(insn.jump_target)
+            last = instructions[-1]
+            if (end in self.func_db and not last.is_terminator
+                    and last.mnemonic not in ("int3", "ud2", "hlt", "iret", "iretd")):
+                tails.add(end)
+            facts.append((start, self._flag_uses(by_address, start, start, end),
+                          calls, tails))
+
+        # First what each entry and each call's return point does with the
+        # flags it holds, whoever called: they reach a reader, or they may
+        # reach the function's ret unchanged. A callee or tail target that
+        # passes them on hands them to the point after it.
+        reads_in, passes_in, reads_after, passes_after = set(), set(), set(), set()
+
+        def reaches(uses):
+            reads = passes = False
+            for use in uses:
+                if use == "read":
+                    reads = True
+                elif use == "ret":
+                    passes = True
+                elif use[0] == "call" and use[1] is not None:
+                    _, target, site = use
+                    reads |= target in reads_in or (
+                        target in passes_in and site in reads_after)
+                    passes |= target in passes_in and site in passes_after
+                elif use[0] == "tail" and use[1] is not None:
+                    reads |= use[1] in reads_in
+                    passes |= use[1] in passes_in
+            return reads, passes
+
+        points = [(start, entry, reads_in, passes_in)
+                  for start, entry, _, _ in facts]
+        points += [(site, uses, reads_after, passes_after)
+                   for _, _, calls, _ in facts for site, _, uses in calls]
+        changed = True
+        while changed:
+            changed = False
+            for key, uses, read_set, pass_set in points:
+                reads, passes = reaches(uses)
+                if reads and key not in read_set:
+                    read_set.add(key)
+                    changed = True
+                if passes and key not in pass_set:
+                    pass_set.add(key)
+                    changed = True
+
+        # Then which rets are read: a call's returned flags are when they
+        # reach a reader, or pass to a ret that is read itself, and a tail
+        # jump's target returns to the jumping function's caller.
+        ret_live, live_after, every_ret = set(), set(reads_after), False
+        changed = True
+        while changed:
+            changed = False
+            for start, _, calls, tails in facts:
+                returns = every_ret or start in ret_live
+                for site, target, _ in calls:
+                    if returns and site in passes_after and site not in live_after:
+                        live_after.add(site)
+                        changed = True
+                    if site in live_after and target not in ret_live:
+                        ret_live.add(target)
+                        every_ret = every_ret or target is None
+                        changed = True
+                if returns:
+                    for target in tails - ret_live:
+                        ret_live.add(target)
+                        every_ret = every_ret or target is None
+                        changed = True
+        self._flag_plan = (frozenset(reads_in), frozenset(passes_in),
+                           None if every_ret else frozenset(ret_live),
+                           frozenset(live_after))
+        return self._flag_plan
+
+    @staticmethod
+    def _is_switch_jump(insn):
+        """jmp [table + reg*4]: an indexed jump that stays in its function."""
+        return "[" in insn.op_str and "*" in insn.op_str
+
+    def _flag_uses(self, by_address, address, start, end):
+        """What sees the flags at address before something sets them.
+
+        A set of "read", "ret", ("call", target, site) and ("tail", target).
+        CF is followed apart from the rest, since stc and clc set only CF and
+        inc and dec everything but; a shift whose count may be zero sets
+        nothing. A switch's arms are not followed, so its jump is a read.
+        """
+        from .lifter import FLAG_SETTERS, _EFLAGS_SETTERS, _FLAGS_UNDEFINED
+
+        def sets(insn):
+            m = insn.mnemonic
+            if m in ("inc", "dec"):
+                return _OTHER_FLAGS
+            if m in ("stc", "clc", "cmc"):
+                return _CARRY
+            if m in ("shl", "sal", "shr", "sar", "shld", "shrd",
+                     "rol", "ror", "rcl", "rcr"):
+                try:
+                    count = int(insn.op_str.rsplit(",", 1)[-1], 0)
+                except ValueError:  # by cl: may be zero
+                    return frozenset()
+                if not count & 31:
+                    return frozenset()
+                return _CARRY if m in ("rol", "ror", "rcl", "rcr") else _ALL_FLAGS
+            if (m in FLAG_SETTERS or m in _EFLAGS_SETTERS
+                    or m in _FLAGS_UNDEFINED or m in _FLAG_WRITERS
+                    or m in _FPU_COMPARES or m in _STRING_COMPARES):
+                return _ALL_FLAGS
+            return frozenset()
+
+        uses, pending, seen = set(), [(address, _ALL_FLAGS)], set()
+        while pending:
+            at, unset = pending.pop()
+            while (at, unset) not in seen:
+                seen.add((at, unset))
+                insn = by_address.get(at)
+                if insn is None:
+                    if at == end and end in self.func_db:
+                        uses.add(("tail", end))
+                    break
+                m = insn.mnemonic
+                if _flags_read(insn) & unset:
+                    uses.add("read")
+                    break
+                if insn.is_call:
+                    uses.add(("call", insn.call_target, insn.address))
+                    break
+                if insn.is_ret:
+                    uses.add("ret")
+                    break
+                unset -= sets(insn)
+                if not unset or m in ("int3", "ud2", "hlt", "iret", "iretd"):
+                    break
+                if insn.is_branch:
+                    target = insn.jump_target
+                    if target is None:
+                        uses.add("read" if self._is_switch_jump(insn) else ("tail", None))
+                        break
+                    if start <= target < end:
+                        pending.append((target, unset))
+                    else:
+                        uses.add(("tail", target))
+                    if insn.is_jump:
+                        break
+                at = insn.end_address
+        return uses
+
+    def _flag_sites(self, start, instructions, fallthrough_target):
+        """The addresses in this function that publish the flags, and
+        whether falling off its end into the next function must too."""
+        reads_in, passes_in, ret_live, live_after = self._flag_boundaries()
+        returns = ret_live is None or start in ret_live
+        sites = set()
+        for insn in instructions:
+            if insn.is_call:
+                # An indirect call's target is unknown here, and no compiler
+                # passes flags into or through a call, so it never publishes.
+                target = insn.call_target
+                carry = target in reads_in or (
+                    target in passes_in and insn.address in live_after)
+            elif insn.is_ret:
+                carry = returns
+            elif insn.is_branch and insn.jump_target is None:
+                carry = returns and not self._is_switch_jump(insn)
+            elif insn.is_branch:
+                target = insn.jump_target
+                carry = self.lifter._is_external_target(target) and (
+                    target in reads_in or (returns and target in passes_in))
+            else:
+                carry = False
+            if carry:
+                sites.add(insn.address)
+        falls = fallthrough_target in reads_in or (
+            returns and fallthrough_target in passes_in)
+        return frozenset(sites), falls
 
     def _func_has_prologue(self, instructions):
         """Check if function starts with push ebp; mov ebp, esp."""
@@ -2483,9 +2755,34 @@ class FunctionTranslator:
             lines.append("    double _fca = 0.0, _fcb = 0.0;")
             lines.append("    (void)_fca; (void)_fcb;")
 
-        # A caller may consume CF even when this function does not.
-        lines.append("    int _cf = g_eflags & 1u; /* incoming carry flag */")
-        self.lifter.needs_cf = True
+        # Add _cf for carry-dependent instructions.
+        #
+        # adc/sbb read CF directly, and so does a jb/jae whose flags came from
+        # arithmetic rather than a cmp -- the bit-stream decoders in the Xbox
+        # XCompress code are nothing but "add reg,reg" followed by jae, and a
+        # cmovb/cmovae after an add reads the same carry. Which setter a branch
+        # reads is the lifter's tracking rule, mirrored here so only the
+        # functions that consume CF declare it: computing it beside every add
+        # in the image would be a line per add in 48,000 functions.
+        # A function that hands its flags across a call boundary produces CF
+        # for the reader on the far side, and one that reads its caller's
+        # flags starts from the carry the caller published.
+        reads_in, _, _, live_after = self._flag_boundaries()
+        caller_flags = start in reads_in
+        publish_sites, publish_tail = self._flag_sites(
+            start, instructions, fallthrough_target)
+        self.lifter.flag_publish_sites = publish_sites
+        self.lifter.flag_live_returns = live_after
+        has_carry = (self._function_needs_cf(instructions)
+                     or bool(publish_sites) or publish_tail)
+        if has_carry:
+            carry_in = "g_eflags & 1u" if caller_flags else "0"
+            lines.append(f"    int _cf = {carry_in}; /* carry flag */")
+        # Only functions that consume CF pay for producing it: an adc/sbb
+        # reading a never-written _cf silently drops every carry, which
+        # corrupts multi-word arithmetic (add/adc pairs) and the shr/adc
+        # idiom MSVC emits for odd trailing elements.
+        self.lifter.needs_cf = has_carry
         self.lifter.flag_tags = flag_tags
         self.lifter.publishes_ebp = "ebp" in used_regs
 
@@ -2598,7 +2895,8 @@ class FunctionTranslator:
                 changed = False
                 for bb in blocks:
                     incoming = _incoming_flag_state(
-                        preds[bb.start], out_state, bb.start == start)
+                        preds[bb.start], out_state, bb.start == start,
+                        caller_flags)
                     _, new_out = lift_basic_block(
                         self.lifter, bb, flag_state=incoming)
                     if out_state.get(bb.start) != new_out:
@@ -2627,7 +2925,7 @@ class FunctionTranslator:
             # predecessor is known here even though it sits later in address
             # order.
             incoming = _incoming_flag_state(preds[bb.start], settled_state,
-                                            bb.start == start)
+                                            bb.start == start, caller_flags)
 
             stmts, out_state[bb.start] = lift_basic_block(
                 self.lifter, bb, flag_state=incoming)
@@ -2647,8 +2945,10 @@ class FunctionTranslator:
 
         # Continue into the next function when control runs off the bottom.
         if fallthrough_target is not None:
-            for stmt in publish_flags(out_state.get(blocks[-1].start)):
-                lines.append(f"    {stmt}")
+            if publish_tail:
+                for stmt in publish_flags(out_state.get(blocks[-1].start),
+                                          "flags across call boundary"):
+                    lines.append(f"    {stmt}")
             if fallthrough_target in debug_slide_bypasses.values():
                 lines.append(f"loc_{fallthrough_target:08X}: ;")
             ft_name = self.lifter._call_target_name(fallthrough_target)

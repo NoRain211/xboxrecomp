@@ -1376,6 +1376,11 @@ class Lifter:
         # Set per-function by translator: every flag setter also writes _fk,
         # for joins whose predecessors set the flags differently.
         self.flag_tags = False
+        # Set per-function by translator: the call, ret and jump addresses
+        # where the flags must be in g_eflags, and the calls whose returned
+        # flags are read (FunctionTranslator._flag_boundaries).
+        self.flag_publish_sites = frozenset()
+        self.flag_live_returns = frozenset()
         self.publishes_ebp = False  # Set per-function: has a real frame
         self.trace_exit_name = None  # Set per-function when traced
         self.force_return_value = None   # Set per-function by --force-return
@@ -3951,8 +3956,15 @@ def _is_rep_compare(insn):
                                    "scasb", "scasw", "scasd"))
 
 
-def publish_flags(state):
-    """Export the modeled arithmetic flags before crossing a function boundary."""
+def publish_flags(state, note="flags across call boundary"):
+    """Write the tracked setter's CF/PF/ZF/SF/OF into g_eflags.
+
+    Each flag comes from the condition a jcc on it would use (_make_condition),
+    so the image and the branches agree, and a flag with no rule keeps the bit
+    g_eflags held. Called before calls, rets and tail jumps whose far side
+    reads the flags (FunctionTranslator._flag_boundaries), so flags a callee
+    returns in reach the caller's jcc.
+    """
     if not state or state[0] == "eflags":
         return []
     mask = 0
@@ -3998,15 +4010,14 @@ def lift_basic_block(lifter, bb, flag_state=None):
     while i < len(insns):
         curr = insns[i]
 
-        if (curr.is_call or curr.is_ret
-                or (curr.is_branch and (curr.jump_target is None
-                    or lifter._is_external_target(curr.jump_target)))):
+        if curr.address in lifter.flag_publish_sites:
             stmts.extend(publish_flags(
-                (last_flag_setter, last_flag_ops) if last_flag_setter else None))
+                (last_flag_setter, last_flag_ops) if last_flag_setter else None,
+                "flags across call boundary"))
 
         # Try cmp/test + jcc pattern first (2-instruction match)
-        match = (None if i + 1 < len(insns) and insns[i + 1].jump_target is not None
-                 and lifter._is_external_target(insns[i + 1].jump_target)
+        match = (None if i + 1 < len(insns)
+                 and insns[i + 1].address in lifter.flag_publish_sites
                  else try_match_cmp_jcc(insns, i, lifter=lifter))
         if match:
             stmt, consumed = match
@@ -4177,7 +4188,7 @@ def lift_basic_block(lifter, bb, flag_state=None):
                 curr.mnemonic, list(curr.operands))
         elif curr.is_call:
             last_flag_setter, last_flag_ops = "eflags", []
-            if lifter.needs_cf:
+            if lifter.needs_cf and curr.address in lifter.flag_live_returns:
                 stmts.append("_cf = g_eflags & 1u; /* callee carry */")
         elif curr.mnemonic in _EFLAGS_PRESERVE:
             pass  # These don't affect EFLAGS

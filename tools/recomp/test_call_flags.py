@@ -9,6 +9,24 @@ from tools.recomp import config
 from tools.recomp.translator import FunctionTranslator
 
 
+def test_only_boundaries_whose_far_side_reads_flags_publish(monkeypatch):
+    base = 0x10000
+    image = bytearray(b'\xcc' * 0x50)
+    # caller: call answer; jne done; call plain; done: ret
+    image[:13] = bytes.fromhex('e81b0000007505e834000000c3')
+    image[0x20:0x23] = image[0x40:0x43] = bytes.fromhex('39c8c3')  # cmp eax,ecx; ret
+    monkeypatch.setattr(config, '_SECTIONS', [
+        config.Section('.text', base, len(image), 0, len(image), True)])
+    db = {base + off: {'start': hex(base + off), 'end': base + off + size,
+                       'name': name}
+          for off, size, name in ((0, 13, 'caller'), (0x20, 3, 'answer'),
+                                  (0x40, 3, 'plain'))}
+    translator = FunctionTranslator(bytes(image), db)
+    caller, answer, plain = (translator.translate_function(a, db[a]) for a in db)
+    assert 'g_eflags & 0x40u' in caller
+    assert 'flags across call boundary' in answer
+    # The same compare whose flags nobody reads translates as before.
+    assert 'g_eflags' not in plain and '_cf' not in plain
 def test_flags_survive_two_calls_and_both_return_paths(tmp_path, monkeypatch):
     vcvars = compiler._find_vcvars()
     if vcvars is None:
