@@ -1355,13 +1355,16 @@ class FunctionTranslator:
 
     def _read_bounded_jump_table(self, table_va, lower, limit):
         """Read table entries in [table_va, limit) that point into
-        [lower, table_va). Slot zero may be an unreachable biased slot."""
+        [lower, table_va). Slot zero may be an unreachable biased slot;
+        zero slots are holes, not the end of the table."""
         targets = []
         for entry_va in range(table_va, limit, 4):
             offset = va_to_file_offset(entry_va)
             if offset is None or offset + 4 > len(self.xbe_data):
                 break
             target = struct.unpack_from('<I', self.xbe_data, offset)[0]
+            if target == 0:
+                continue
             if not (lower <= target < table_va):
                 if entry_va == table_va:
                     continue
